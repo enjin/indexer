@@ -10,7 +10,7 @@ const MAX_BLOCK = 0xffff_ffffn
 
 export type MintRateLimitSubject = { collectionId: string; tokenId?: string | null }
 type MintRateLimitSnapshot =
-    { limit: MintRateLimit; window: MintRateWindow; pending?: MintRateLimitState['pending'] } | null | undefined
+    { limit: MintRateLimit; window: MintRateWindow; pending?: { effectiveBlock: bigint } | null } | null | undefined
 type MintRateLimitPayload = { max: string; period: string } | null
 
 export interface MintRateLimitStatus {
@@ -40,7 +40,12 @@ export function mintRateLimitUsageAtBlock(window: MintRateWindow, period: bigint
 }
 
 export function mintRateLimitBlocked(state: MintRateLimitSnapshot, block: bigint): boolean {
-    return !!state && mintRateLimitUsageAtBlock(state.window, state.limit.period, block) >= state.limit.max
+    return !!state && mintRateLimitRemaining(state, block) === 0n
+}
+
+export function mintRateLimitRemaining(state: NonNullable<MintRateLimitSnapshot>, block: bigint): bigint {
+    const remaining = state.limit.max - mintRateLimitUsageAtBlock(state.window, state.limit.period, block)
+    return remaining > 0n ? remaining : 0n
 }
 
 export function mintRateLimitAvailableAt(state: MintRateLimitSnapshot, block: bigint): bigint | undefined {
