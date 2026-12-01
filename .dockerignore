@@ -1,4 +1,16 @@
 /.git
+/.github
+/.husky
 /node_modules
 /lib
+/docs
+/tests
+/graphify-out
 /*Versions.json
+/*.md
+.env
+.env.*
+!.env.example
+docker-compose.yml
+Dockerfile
+.dockerignore

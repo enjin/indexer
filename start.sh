@@ -25,10 +25,27 @@ run_and_report() {
     crash_phase=$1
     shift
 
-    if "$@"; then
+    # Run the command in the background and forward SIGINT/SIGTERM to it. When this
+    # shell is PID 1 a foreground child never sees the signal, so Kubernetes would
+    # SIGKILL the pod at the end of the grace period instead of letting it shut down.
+    "$@" &
+    child_pid=$!
+    trap 'kill -TERM "$child_pid" 2>/dev/null || true' INT TERM
+
+    # A trapped signal interrupts wait, so keep waiting until the child has exited.
+    while :; do
+        if wait "$child_pid"; then
+            crash_status=0
+        else
+            crash_status=$?
+        fi
+        kill -0 "$child_pid" 2>/dev/null || break
+    done
+
+    trap - INT TERM
+
+    if [ "$crash_status" -eq 0 ]; then
         return 0
-    else
-        crash_status=$?
     fi
 
     send_crash_report "$crash_status" "$crash_phase"
@@ -50,9 +67,9 @@ run_graphql() {
 
     trap 'graphql_shutdown_requested=true; stop_graphql_processes' INT TERM
 
-    pnpm run metrics &
+    node -r dotenv/config lib/prom-metrics/index.js &
     metrics_pid=$!
-    pnpm run decoder &
+    node -r dotenv/config lib/decoder/server.js &
     decoder_pid=$!
     node \
         -r dotenv/config \
@@ -87,9 +104,9 @@ run_graphql() {
 if [ "$ROLE" = "processor" ]; then
     if [ "$TRUNCATE_DATABASE" != "true" ]; then
         echo "Running database migration..."
-        run_and_report migration pnpm run db:migrate
+        run_and_report migration node -r dotenv/config lib/migrate.js
         echo "Starting processor..."
-        run_and_report runtime pnpm run processor
+        run_and_report runtime node -r dotenv/config lib/main.js
     else
         pnpm run db:wipe || exit
     fi
@@ -98,7 +115,7 @@ elif [ "$ROLE" = "graphql" ]; then
     # then terminate the side processes and exit so Kubernetes restarts the pod.
     run_graphql
 elif [ "$ROLE" = "worker" ]; then
-    run_and_report runtime pnpm run worker
+    run_and_report runtime node -r dotenv/config lib/worker/index.js
 else
     echo "Could not match the container role \"$ROLE\""
     exit 1
