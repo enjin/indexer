@@ -16,10 +16,12 @@ import {
 } from '~/pallet/multi-tokens/events/mint-rate-limit'
 import { toMintRateLimitStateModel } from '~/pallet/multi-tokens/processors/mint-rate-limit-state'
 import { decodeCollectionStorageValue, getMixedCollection } from '~/pallet/multi-tokens/storage/collection-values'
+import { readMintAvailabilitySnapshot } from '~/pallet/multi-tokens/storage/mint-availability'
 import { normalizeMintRateLimitState } from '~/pallet/multi-tokens/storage/mint-rate-limit'
 import { decodeTokenStorageValue } from '~/pallet/multi-tokens/storage/token-values'
 import { calls, events, storage } from '~/type'
 import config from '~/util/config'
+import Rpc from '~/util/rpc'
 import { Sns, type SnsEvent } from '~/util/sns'
 import { applyPendingMintRateLimitChanges } from '~/worker/jobs/tokens/apply-pending-mint-rate-limit-changes'
 
@@ -319,6 +321,91 @@ function encodeCurrentAndLegacy(
 
     return { runtime, current, legacy: new Codec(types).encodeToHex(type, legacyValue) }
 }
+
+void test('mint availability reads both scopes and supply from the same current chain block', async (t) => {
+    const metadata = fs
+        .readFileSync('typegen/canary-matrixchain.jsonl', 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as MetadataLine)
+        .find((line) => line.specVersion === 1040)
+    assert(metadata)
+    const blockHash = `0x${'aa'.repeat(32)}`
+    const collection = encodeCurrentAndLegacy('Collections', collectionValue(rateState()))
+    const { runtime } = collection
+    const collectionKey = runtime.encodeStorageKey('MultiTokens.Collections', 34n)
+    const tokenKey = runtime.encodeStorageKey('MultiTokens.Tokens', 34n, 12n)
+    const zeroSupply = encodeCurrentAndLegacy('Tokens', { ...tokenValue(rateState()), supply: 0n }, runtime)
+    const positiveSupply = encodeCurrentAndLegacy('Tokens', tokenValue(rateState()), runtime)
+    const values = new Map<string, string | null>([
+        [collectionKey, collection.current],
+        [tokenKey, zeroSupply.current],
+    ])
+    const getMetadata = t.mock.fn((hash: string) => {
+        assert.equal(hash, blockHash)
+        return Promise.resolve(metadata.metadata)
+    })
+    const getRuntimeVersion = (hash: string) => {
+        assert.equal(hash, blockHash)
+        return Promise.resolve({
+            specName: metadata.specName,
+            specVersion: metadata.specVersion,
+            implName: '',
+            implVersion: 0,
+        })
+    }
+    const queryStorage = t.mock.fn((keys: string[], hash: string) => {
+        assert.equal(hash, blockHash)
+        return Promise.resolve([{ block: blockHash, changes: keys.map((key) => [key, values.get(key) ?? null]) }])
+    })
+    t.mock.method(Rpc, 'getInstance', () =>
+        Promise.resolve({
+            api: {
+                rpc: {
+                    chain: {
+                        getHeader: () =>
+                            Promise.resolve({ hash: { toHex: () => blockHash }, number: { toBigInt: () => 201n } }),
+                    },
+                    state: {
+                        getRuntimeVersion: { raw: getRuntimeVersion },
+                        getMetadata: { raw: getMetadata },
+                        queryStorageAt: { raw: queryStorage },
+                    },
+                },
+            },
+        })
+    )
+
+    const newItem = await readMintAvailabilitySnapshot(34n)
+    assert(newItem)
+    assert.equal(newItem.block, 201n)
+    assert.equal(newItem.collection?.limit.max, largeMaximum)
+    assert.equal(newItem.token, undefined)
+    assert.deepEqual(queryStorage.mock.calls[0].arguments[0], [collectionKey])
+
+    const zeroItem = await readMintAvailabilitySnapshot(34n, 12n)
+    assert(zeroItem)
+    assert.equal(zeroItem.collection?.limit.max, largeMaximum)
+    assert.equal(zeroItem.token?.limit.max, largeMaximum)
+    assert.deepEqual(queryStorage.mock.calls[1].arguments[0], [collectionKey, tokenKey])
+
+    values.set(tokenKey, positiveSupply.current)
+    const positiveItem = await readMintAvailabilitySnapshot(34n, 12n)
+    assert(positiveItem)
+    assert.equal(positiveItem.collection, undefined)
+    assert.equal(positiveItem.token?.limit.max, largeMaximum)
+
+    values.set(tokenKey, zeroSupply.legacy)
+    values.set(collectionKey, collection.legacy)
+    const legacyItem = await readMintAvailabilitySnapshot(34n, 12n)
+    assert(legacyItem)
+    assert.equal(legacyItem.collection, undefined)
+    assert.equal(legacyItem.token, undefined)
+    assert.equal(getMetadata.mock.callCount(), 1)
+
+    values.set(tokenKey, null)
+    assert.equal(await readMintAvailabilitySnapshot(34n, 12n), null)
+})
 
 void test('Canary Relaychain 1080 decodes current and pre-v6 token and collection storage', () => {
     const runtime = runtimeFor('canary-relaychain', 1080)
