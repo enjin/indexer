@@ -496,7 +496,10 @@ void test('force batch has a readable continue-on-error view and unwraps proxied
             type: 'item',
             title: 'Transfer ENJ',
             subtitle: 'x 1',
-            fields: [{ type: 'coin', title: 'Amount', coinId: 'enjin', value: '100' }],
+            fields: [
+                { type: 'text', title: 'Destination', value: '0x05060708' },
+                { type: 'coin', title: 'Amount', coinId: 'enjin', value: '100' },
+            ],
         },
     ])
 })
@@ -1005,10 +1008,25 @@ void test('decodes batch-all batch transfer with transfer amounts and their tota
         subtitle: 'x 9',
         fields: [
             { type: 'asset', value: '2341-1' },
+            {
+                type: 'text',
+                title: 'Recipient',
+                value: '0x3c5058b4984860f4a2ff5624eb688dbdb9d4ba28712b2bfcb8a1f7a73a828809',
+            },
             { type: 'text', title: 'Amount', value: '5' },
             { type: 'asset', value: '2341-7' },
+            {
+                type: 'text',
+                title: 'Recipient',
+                value: '0x3c5058b4984860f4a2ff5624eb688dbdb9d4ba28712b2bfcb8a1f7a73a828809',
+            },
             { type: 'text', title: 'Amount', value: '3' },
             { type: 'asset', value: '2341-5' },
+            {
+                type: 'text',
+                title: 'Recipient',
+                value: '0x3c5058b4984860f4a2ff5624eb688dbdb9d4ba28712b2bfcb8a1f7a73a828809',
+            },
             { type: 'text', title: 'Amount', value: '1' },
         ],
     })
@@ -1476,4 +1494,146 @@ void test('approve_collection view matches approve_token pattern for consistency
     assert.ok(collectionExpiration, 'Collection approval must show expiration')
     assert.ok(tokenExpiration, 'Token approval must show expiration')
     assert.equal(collectionExpiration.value, tokenExpiration.value, 'Expiration format must be consistent')
+})
+
+const RECIPIENT = { Id: [1, 2, 3, 4] }
+
+function listingCall(method: 'create_listing' | 'create_listing_and_match', make: string, take: string) {
+    const [makeCollection, makeToken] = make.split('-')
+    const [takeCollection, takeToken] = take.split('-')
+    const descriptor = {
+        make_asset_id: { collection_id: makeCollection, token_id: makeToken },
+        take_asset_id: { collection_id: takeCollection, token_id: takeToken },
+        amount: '1',
+        price: '1000000000000000000000',
+        salt: '0x01',
+        start_block: null,
+        listing_data: 'FixedPrice',
+    }
+
+    return {
+        Marketplace: {
+            [method]: method === 'create_listing' ? { descriptor } : { descriptor, match_limit: '1' },
+        },
+    }
+}
+
+void test('a listing between two non-native assets is not supported', () => {
+    assert.throws(
+        () => buildTransactionView(listingCall('create_listing', '2000-1', '7777-1'), NETWORK),
+        UnsafeTransactionViewError
+    )
+})
+
+void test('a matching listing between two non-native assets is not supported', () => {
+    assert.throws(
+        () => buildTransactionView(listingCall('create_listing_and_match', '2000-1', '7777-1'), NETWORK),
+        UnsafeTransactionViewError
+    )
+})
+
+void test('an offer between two non-native assets is not supported', () => {
+    assert.throws(
+        () => buildTransactionView(listingCall('create_listing', '7777-1', '2000-1'), NETWORK),
+        UnsafeTransactionViewError
+    )
+})
+
+void test('a listing priced in ENJ keeps its ENJ price', () => {
+    const view = buildTransactionView(listingCall('create_listing', '2000-1', '0-0'), NETWORK)
+
+    assert.equal(view.title, 'List Asset')
+    assert.ok(
+        view.fields.some(
+            (f) =>
+                f.type === 'coin' && f.title === 'Price' && f.coinId === 'enjin' && f.value === '1000000000000000000000'
+        )
+    )
+})
+
+void test('an ENJ transfer shows its destination', () => {
+    const view = buildTransactionView({ Balances: { transfer_keep_alive: { dest: RECIPIENT, value: '100' } } }, NETWORK)
+
+    assert.deepEqual(view.fields, [
+        { type: 'text', title: 'Network', value: 'Enjin Matrixchain' },
+        { type: 'text', title: 'Destination', value: '0x01020304' },
+        { type: 'coin', title: 'Amount', coinId: 'enjin', value: '100' },
+    ])
+})
+
+void test('an NFT transfer shows its recipient', () => {
+    const view = buildTransactionView(
+        {
+            MultiTokens: {
+                transfer: {
+                    recipient: RECIPIENT,
+                    collection_id: '10',
+                    params: { Simple: { token_id: '2', amount: '1' } },
+                },
+            },
+        },
+        NETWORK
+    )
+
+    assert.ok(view.fields.some((f) => f.type === 'text' && f.title === 'Recipient' && f.value === '0x01020304'))
+})
+
+void test('a batch NFT transfer shows each recipient', () => {
+    const view = buildTransactionView(
+        {
+            MultiTokens: {
+                batch_transfer: {
+                    collection_id: '10',
+                    recipients: [
+                        { account_id: [1, 2, 3, 4], params: { Simple: { token_id: '2', amount: '1' } } },
+                        { account_id: [5, 6, 7, 8], params: { Simple: { token_id: '3', amount: '1' } } },
+                    ],
+                },
+            },
+        },
+        NETWORK
+    )
+
+    const recipients = view.fields.filter((f) => f.type === 'text' && f.title === 'Recipient').map((f) => f.value)
+    assert.deepEqual(recipients, ['0x01020304', '0x05060708'])
+})
+
+function teleportCall(beneficiary: unknown) {
+    return {
+        XcmPallet: {
+            limited_teleport_assets: {
+                beneficiary,
+                assets: { V5: [{ id: { parents: 1, interior: { Here: null } }, fun: { Fungible: '10' } }] },
+            },
+        },
+    }
+}
+
+void test('a V5 teleport shows its beneficiary', () => {
+    const view = buildTransactionView(
+        teleportCall({ V5: { parents: 0, interior: { X1: [{ AccountId32: { network: null, id: '0xabcd' } }] } } }),
+        NETWORK
+    )
+
+    assert.ok(view.fields.some((f) => f.type === 'text' && f.title === 'Beneficiary' && f.value === '0xabcd'))
+})
+
+void test('a V3 teleport shows its beneficiary', () => {
+    const view = buildTransactionView(
+        teleportCall({ V3: { parents: 0, interior: { X1: { AccountId32: { network: null, id: '0xabcd' } } } } }),
+        NETWORK
+    )
+
+    assert.ok(view.fields.some((f) => f.type === 'text' && f.title === 'Beneficiary' && f.value === '0xabcd'))
+})
+
+void test('a teleport whose beneficiary is not a single account is refused', () => {
+    assert.throws(
+        () =>
+            buildTransactionView(
+                teleportCall({ V5: { parents: 1, interior: { X1: [{ Parachain: '1000' }] } } }),
+                NETWORK
+            ),
+        UnsafeTransactionViewError
+    )
 })
