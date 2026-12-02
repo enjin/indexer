@@ -1,12 +1,28 @@
 import { TransactionViewBuilder } from '../builder'
 import { displayValue, getArg } from '../call'
 import { MARKETPLACE_LISTING_DEPOSIT } from '../constants'
+import { UnsafeTransactionViewError } from '../errors'
 import type { ViewBuilderFn } from '../types'
 
 function isOfferMakeAsset(params: Record<string, unknown>): boolean {
     const collectionId = displayValue(getArg(params, 'descriptor.make_asset_id.collection_id'))
     const tokenId = displayValue(getArg(params, 'descriptor.make_asset_id.token_id'))
     return collectionId === '0' && tokenId === '0'
+}
+
+/**
+ * Listing views label the price in the native coin, so they support only pairs with a native
+ * side. Which side of a pair of two other assets is the currency depends on chain state, so
+ * such listings are reported as not safely displayable.
+ */
+function assertNativeCurrency(params: Record<string, unknown>): void {
+    const side = (path: string) =>
+        displayValue(getArg(params, `${path}.collection_id`)) === '0' &&
+        displayValue(getArg(params, `${path}.token_id`)) === '0'
+
+    if (!side('descriptor.make_asset_id') && !side('descriptor.take_asset_id')) {
+        throw new UnsafeTransactionViewError('Cannot safely display a listing that is not priced in the native coin')
+    }
 }
 
 function assetId(collectionId: string, tokenId: string): string {
@@ -24,6 +40,7 @@ function variantName(value: unknown): string {
 }
 
 export const buildCreateListingView: ViewBuilderFn = ({ call, network, coinId }) => {
+    assertNativeCurrency(call.params)
     const offer = isOfferMakeAsset(call.params)
     const title = offer ? 'Make Offer' : 'List Asset'
     const amount = displayValue(getArg(call.params, 'descriptor.amount', '1'))
@@ -55,6 +72,7 @@ export const buildCreateListingView: ViewBuilderFn = ({ call, network, coinId })
 }
 
 export const buildCreateListingAndMatchView: ViewBuilderFn = ({ call, network, coinId }) => {
+    assertNativeCurrency(call.params)
     const offer = isOfferMakeAsset(call.params)
     const amount = displayValue(getArg(call.params, 'descriptor.amount', '1'))
     const price = displayValue(getArg(call.params, 'descriptor.price', '0'))

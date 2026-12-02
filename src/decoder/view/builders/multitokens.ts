@@ -25,10 +25,12 @@ export const buildTransferTokenView: ViewBuilderFn = ({ call, network }) => {
     const collectionId = displayValue(getArg(call.params, 'collection_id'))
     const tokenId = displayValue(getArg(call.params, 'params.Simple.token_id'))
     const amount = displayValue(getArg(call.params, 'params.Simple.amount'))
+    const recipient = account(call.params, 'recipient')
 
     return TransactionViewBuilder.create('Transfer NFT')
         .when(collectionId, (b) => b.withResource('asset', assetId(collectionId, tokenId)))
         .withNetwork(network)
+        .when(recipient, (b) => b.withText('Recipient', recipient))
         .when(amount, (b) => b.withText('Amount', amount))
         .build()
 }
@@ -43,7 +45,9 @@ export const buildBatchTransferTokenView: ViewBuilderFn = ({ call, network }) =>
     for (const [index] of recipients.entries()) {
         const tokenId = displayValue(getArg(call.params, `recipients.${index}.params.Simple.token_id`))
         const amount = displayValue(getArg(call.params, `recipients.${index}.params.Simple.amount`))
+        const recipient = account(call.params, `recipients.${index}.account_id`)
         if (tokenId) builder.withResource('asset', assetId(collectionId, tokenId))
+        if (recipient) builder.withText('Recipient', recipient)
         if (amount) builder.withText('Amount', amount)
     }
 

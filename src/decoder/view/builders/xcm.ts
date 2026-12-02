@@ -3,6 +3,30 @@ import { displayValue, getArg } from '../call'
 import { UnsafeTransactionViewError } from '~/decoder/view/errors'
 import type { ViewBuilderFn } from '../types'
 
+/**
+ * The account a teleport credits, from a beneficiary location of one AccountId32 junction
+ * (X1 is an object in V2/V3 and a one-item array from V4). Anything else is refused, so the
+ * signer never confirms a teleport without seeing who receives it.
+ */
+function beneficiaryAccount(beneficiary: unknown): string {
+    if (beneficiary === undefined) return ''
+    if (!beneficiary || typeof beneficiary !== 'object' || Array.isArray(beneficiary)) {
+        throw new UnsafeTransactionViewError('Cannot safely display teleport beneficiary')
+    }
+
+    const versions = Object.keys(beneficiary)
+    const location = versions.length === 1 ? (beneficiary as Record<string, unknown>)[versions[0]] : undefined
+    const x1 = getArg({ location }, 'location.interior.X1')
+    const junction = Array.isArray(x1) ? (x1.length === 1 ? x1[0] : undefined) : x1
+    const id = displayValue(getArg({ junction }, 'junction.AccountId32.id'))
+
+    if (getArg({ location }, 'location.parents') !== 0 || !id) {
+        throw new UnsafeTransactionViewError('Cannot safely display teleport beneficiary')
+    }
+
+    return id
+}
+
 export const buildTeleportView: ViewBuilderFn = ({ call, network, coinId }) => {
     const assets = getArg(call.params, 'assets')
     if (!assets || typeof assets !== 'object' || Array.isArray(assets)) {
@@ -40,8 +64,11 @@ export const buildTeleportView: ViewBuilderFn = ({ call, network, coinId }) => {
     ) {
         throw new UnsafeTransactionViewError('Cannot safely display teleport amount')
     }
+    const beneficiary = beneficiaryAccount(getArg(call.params, 'beneficiary'))
+
     return TransactionViewBuilder.create('Teleport ENJ')
         .withNetwork(network)
+        .when(beneficiary, (b) => b.withText('Beneficiary', beneficiary))
         .withCoin('Amount', displayValue(amount), coinId)
         .build()
 }
