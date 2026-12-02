@@ -23,7 +23,7 @@ import { EventHandlerResult } from '~/processor.handler'
 import Big from 'big.js'
 import { hasV6CollectionLayout } from '~/pallet/multi-tokens/storage/collection-values'
 import { hasV6TokenLayout } from '~/pallet/multi-tokens/storage/token-values'
-import { toMintRateLimitStateModel } from '~/pallet/multi-tokens/processors/mint-rate-limit-state'
+import { refreshMintRateLimitState } from '~/pallet/multi-tokens/processors/mint-rate-limit-state'
 
 export async function refreshMintRateLimits(
     ctx: CommonContext,
@@ -43,11 +43,7 @@ export async function refreshMintRateLimits(
     ])
 
     if (chainToken) {
-        token.mintRateLimit = toMintRateLimitStateModel(
-            chainToken.mintRateLimit,
-            block.height,
-            token.mintRateLimit?.mintBlockedUntil
-        )
+        token.mintRateLimit = await refreshMintRateLimitState(ctx, token, chainToken.mintRateLimit, block)
     } else {
         ctx.log.warn(`[Minted] Token ${token.id} was absent while refreshing its mint rate limit`)
     }
@@ -57,10 +53,11 @@ export async function refreshMintRateLimits(
         return false
     }
 
-    token.collection.mintRateLimit = toMintRateLimitStateModel(
+    token.collection.mintRateLimit = await refreshMintRateLimitState(
+        ctx,
+        token.collection,
         chainCollection.mintRateLimit,
-        block.height,
-        token.collection.mintRateLimit?.mintBlockedUntil
+        block
     )
     return true
 }

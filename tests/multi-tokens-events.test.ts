@@ -22,15 +22,25 @@ import {
     TokenNamedReserve,
 } from '~/model'
 import { FindOperator } from 'typeorm'
+import config from '~/util/config'
 import { encodeAddress } from '~/util/tools'
 
 // The processors pull in the queue helpers, which open BullMQ connections; stub them so the run exits.
 const testRequire = createRequire(__filename)
 const noop = () => Promise.resolve()
 const queueStubs = { dispatchComputeStats: noop, dispatchComputeAccountStats: noop, dispatchComputeMetadata: noop }
+const notificationRedis = {
+    hset: (_key: string, fields: Record<string, string>) => Promise.resolve(Object.keys(fields).length),
+}
 const stubbed: [string, NodeJS.Module | undefined][] = []
 for (const [path, exports] of [
-    ['~/queue', { QueueUtils: queueStubs }],
+    [
+        '~/queue',
+        {
+            QueueUtils: queueStubs,
+            TokensQueue: { client: Promise.resolve(notificationRedis), toKey: (key: string) => key },
+        },
+    ],
     ['~/queue/queue-utils', queueStubs],
 ] as const) {
     const resolved = testRequire.resolve(path)
@@ -441,6 +451,56 @@ void test('TokenUpdated clears deposits and memberships when the replacement dro
     assert.equal(saved.behavior.type, TokenBehaviorType.IsCurrency)
     assert.equal(saved.nonFungible, false)
     assert.deepEqual(store.all(TokenGroupToken), [])
+})
+
+void test('TokenUpdated preserves a due mint-rate replacement before saving the refreshed policy', async (t) => {
+    const originalTopic = config.amazonSns.topicArn
+    config.amazonSns.topicArn = 'fixture-only'
+    t.after(() => {
+        config.amazonSns.topicArn = originalTopic
+    })
+
+    const { token, rows } = updatedTokenRows()
+    const { block, ctx, store, event, setEncodedStorage } = await fixture(rows)
+    const oldLimit = { period: 64, max: 100n }
+    const newLimit = { period: 128, max: 200n }
+    const window = { lastSlot: 0, buckets: Array<bigint>(9).fill(0n) }
+    const pending = { effectiveBlock: HEIGHT, newLimit }
+    const updated = event('MultiTokens.TokenUpdated', tokenUpdatedEvent)
+    setEncodedStorage('Tokens', [7n, 1n], storedToken({ mintRateLimit: { limit: oldLimit, window, pending } }))
+    await processors.tokenUpdated(ctx, { ...block, height: HEIGHT - 2 }, updated, false)
+
+    const saveReceipt = t.mock.method(notificationRedis, 'hset', (_key: string, fields: Record<string, string>) => {
+        assert.equal(store.get(Token, token.id).mintRateLimit?.pending?.effectiveBlock, BigInt(HEIGHT))
+        return Promise.resolve(Object.keys(fields).length)
+    })
+    await processors.tokenUpdated(ctx, { ...block, height: HEIGHT - 1 }, updated, false)
+    assert.equal(saveReceipt.mock.callCount(), 0)
+    assert.equal(store.get(Token, token.id).mintRateLimit?.pending?.effectiveBlock, BigInt(HEIGHT))
+
+    setEncodedStorage(
+        'Tokens',
+        [7n, 1n],
+        storedToken({ mintRateLimit: { limit: newLimit, window, pending: undefined } })
+    )
+    await processors.tokenUpdated(ctx, block, updated, false)
+    const refreshed = store.get(Token, token.id).mintRateLimit
+    assert.ok(refreshed)
+    assert.deepEqual(refreshed.limit.toJSON(), { period: '128', max: '200' })
+    assert.equal(refreshed.pending, null)
+
+    assert.equal(saveReceipt.mock.callCount(), 1)
+    const [key, fields] = saveReceipt.mock.calls[0].arguments
+    assert.equal(key, `mint-rate-limit-applied:${config.chainName}:observed`)
+    const [payload] = Object.values(fields).map((value) => JSON.parse(value))
+    assert.deepEqual(payload.observation, { height: HEIGHT, hash: block.hash })
+    assert.equal(payload.event.name, 'MultiTokens.MintRateLimitChangeApplied')
+    assert.deepEqual(payload.event.body, {
+        collectionId: '7',
+        tokenId: '1',
+        effectiveBlock: String(HEIGHT),
+        limit: { period: '128', max: '200' },
+    })
 })
 
 function storedCollection(currencies: [number, number][]) {
