@@ -1,4 +1,4 @@
-import type { IRedisClient, Job } from 'bullmq'
+import type { Job } from 'bullmq'
 import type { EntityManager } from 'typeorm'
 import { connectionManager } from '~/contexts'
 import { MintRateLimitState } from '~/model'
@@ -8,10 +8,14 @@ import {
     mintRateLimitQuietReopening,
 } from '~/pallet/multi-tokens/mint-rate-limit-notifications'
 import { toMintRateLimitStateModel } from '~/pallet/multi-tokens/processors/mint-rate-limit-state'
-import config from '~/util/config'
+import {
+    appliedNotifications,
+    type AppliedNotificationPayload,
+    type AppliedNotifications,
+} from '~/queue/tokens/mint-rate-limit-applied'
 import { finalizedIndexedHeight } from '~/util/finalized-indexed-height'
-import { Sns, type SnsEvent } from '~/util/sns'
-import { isRelay } from '~/util/tools'
+import Rpc from '~/util/rpc'
+import { Sns } from '~/util/sns'
 import { logDebug } from '~/worker/utils'
 
 const BATCH_SIZE = 1000
@@ -23,13 +27,6 @@ type ChangeManager = QueryManager & {
     transaction<R>(apply: (transaction: QueryManager) => Promise<R>): Promise<R>
 }
 type SubjectTable = (typeof SUBJECT_TABLES)[number]
-type AppliedNotifications = { client: Pick<IRedisClient, 'hgetall' | 'hset' | 'hdel'>; key: string }
-
-async function appliedNotifications(): Promise<AppliedNotifications | undefined> {
-    if (!config.amazonSns.topicArn || isRelay()) return
-    const { TokensQueue } = await import('~/queue')
-    return { client: await TokensQueue.client, key: TokensQueue.toKey(`mint-rate-limit-applied:${config.chainName}`) }
-}
 
 async function publishQuietReopenings(manager: ChangeManager, height: number): Promise<Error | undefined> {
     let failure: Error | undefined
@@ -129,29 +126,60 @@ async function applyBatch(
 async function publishAppliedChanges(
     manager: QueryManager,
     height: number,
-    { client, key }: AppliedNotifications
+    { client, key, observationsKey }: AppliedNotifications
 ): Promise<void> {
     const failures: string[] = []
-    for (const [eventId, payload] of Object.entries(await client.hgetall(key))) {
+    const canonicalHashes = new Map<number, string>()
+    const published = new Set<string>()
+    const [applied, observed] = await Promise.all([client.hgetall(key), client.hgetall(observationsKey)])
+    for (const [field, raw] of Object.entries({ ...applied, ...observed })) {
         try {
-            const event = JSON.parse(payload) as SnsEvent
+            const payload = JSON.parse(raw) as AppliedNotificationPayload
+            const event = 'observation' in payload ? payload.event : payload
+            const storageKey = 'observation' in payload ? observationsKey : key
+            if (published.has(event.id)) {
+                await client.hdel(storageKey, field)
+                continue
+            }
             const { collectionId, tokenId, effectiveBlock } = event.body
             const block = BigInt(String(effectiveBlock))
             if (block > BigInt(height)) continue
-            const table = tokenId == null ? 'collection' : 'token'
-            const id = tokenId == null ? String(collectionId) : `${String(collectionId)}-${String(tokenId)}`
-            const [current] = await manager.query<{ pending: string | null }[]>(
-                `SELECT mint_rate_limit #>> '{pending,effectiveBlock}' AS pending FROM "${table}" WHERE id = $1`,
-                [id]
-            )
-            // Another worker can see the payload before the policy transaction commits.
-            if (current?.pending === effectiveBlock) continue
-            if (await Sns.getInstance().sendFinalized(event, block)) await client.hdel(key, eventId)
+            if ('observation' in payload) {
+                const { height: observedHeight, hash } = payload.observation
+                if (observedHeight > height) continue
+                if ((await canonicalHash(observedHeight, canonicalHashes)) !== hash) {
+                    await client.hdel(storageKey, field)
+                    continue
+                }
+            } else {
+                const table = tokenId == null ? 'collection' : 'token'
+                const id = tokenId == null ? String(collectionId) : `${String(collectionId)}-${String(tokenId)}`
+                const [current] = await manager.query<{ pending: string | null }[]>(
+                    `SELECT mint_rate_limit #>> '{pending,effectiveBlock}' AS pending FROM "${table}" WHERE id = $1`,
+                    [id]
+                )
+                // Another worker can see the payload before the policy transaction commits.
+                if (current?.pending === effectiveBlock) continue
+            }
+            if (await Sns.getInstance().sendFinalized(event, block)) {
+                published.add(event.id)
+                await client.hdel(storageKey, field)
+            }
         } catch (error) {
             failures.push(error instanceof Error ? error.message : String(error))
         }
     }
     if (failures.length > 0) throw new Error(`Failed to publish applied mint rate limit changes (${failures[0]})`)
+}
+
+async function canonicalHash(height: number, hashes: Map<number, string>): Promise<string> {
+    const cached = hashes.get(height)
+    if (cached) return cached
+    const { api } = await Rpc.getInstance()
+    const hash = await api.rpc.chain.getBlockHash.raw<string | null>(height)
+    if (!hash || /^0x0*$/.test(hash)) throw new Error(`Canonical block ${height} is unavailable`)
+    hashes.set(height, hash)
+    return hash
 }
 
 export async function applyPendingMintRateLimitChanges(job: Job, manager?: ChangeManager): Promise<void> {

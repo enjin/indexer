@@ -19,7 +19,7 @@ import {
 import { Block, CommonContext, EventItem } from '~/contexts'
 import * as mappings from '~/pallet/index'
 import { DefaultRoyalty, DefaultRoyaltyInfo, TokenMarketBehavior } from '~/pallet/common/types'
-import { toMintRateLimitStateModel } from '~/pallet/multi-tokens/processors/mint-rate-limit-state'
+import { refreshMintRateLimitState } from '~/pallet/multi-tokens/processors/mint-rate-limit-state'
 import { toNativeTokenMetadata } from '~/pallet/multi-tokens/processors/native-token-metadata'
 import { replaceRoyaltyCurrencies } from '~/pallet/multi-tokens/processors/royalty-currencies'
 import { replaceTokenGroupTokens } from '~/pallet/multi-tokens/processors/token-group-memberships'
@@ -96,11 +96,7 @@ export async function collectionUpdated(
             : new MarketPolicy({ beneficiaries: await royaltyBeneficiaries(ctx, market.royalty) })
     collection.attributeCount = stored.attributeCount
     collection.totalDeposit = stored.totalDeposit
-    collection.mintRateLimit = toMintRateLimitStateModel(
-        stored.mintRateLimit,
-        block.height,
-        collection.mintRateLimit?.mintBlockedUntil
-    )
+    collection.mintRateLimit = await refreshMintRateLimitState(ctx, collection, stored.mintRateLimit, block)
     await ctx.store.save(collection)
 
     const missing = await replaceRoyaltyCurrencies(
@@ -148,11 +144,7 @@ export async function tokenUpdated(
     if (stored.infusion !== undefined) token.infusion = stored.infusion
     token.isLendable = stored.isLendable
     token.ephemeralExpiration = stored.ephemeralExpiration ?? null
-    token.mintRateLimit = toMintRateLimitStateModel(
-        stored.mintRateLimit,
-        block.height,
-        token.mintRateLimit?.mintBlockedUntil
-    )
+    token.mintRateLimit = await refreshMintRateLimitState(ctx, token, stored.mintRateLimit, block)
     token.nativeMetadata = toNativeTokenMetadata(stored.metadata)
     if (stored.requiresDeposit === false) {
         // The pallet rejects an account deposit count on tokens that do not require deposits.

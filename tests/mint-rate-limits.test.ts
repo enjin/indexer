@@ -22,6 +22,7 @@ import { decodeTokenStorageValue } from '~/pallet/multi-tokens/storage/token-val
 import { calls, events, storage } from '~/type'
 import config from '~/util/config'
 import Rpc from '~/util/rpc'
+import Rpc from '~/util/rpc'
 import { Sns, type SnsEvent } from '~/util/sns'
 import { applyPendingMintRateLimitChanges } from '~/worker/jobs/tokens/apply-pending-mint-rate-limit-changes'
 
@@ -32,19 +33,21 @@ assert.equal(originalQueueModule, undefined, 'queue module loaded before the tes
 const queueModule = new Module(queueModulePath)
 queueModule.loaded = true
 const appliedPayloads = new Map<string, string>()
+const observedPayloads = new Map<string, string>()
+const payloadsFor = (key: string) => (key.endsWith(':observed') ? observedPayloads : appliedPayloads)
 queueModule.exports = {
     TokensQueue: {
         toKey: (key: string) => key,
         client: Promise.resolve({
             hset: (_key: string, payloads: Record<string, string>) => {
                 assert(_key.startsWith('mint-rate-limit-applied:'))
-                for (const [id, payload] of Object.entries(payloads)) appliedPayloads.set(id, payload)
+                for (const [id, payload] of Object.entries(payloads)) payloadsFor(_key).set(id, payload)
                 return Promise.resolve(Object.keys(payloads).length)
             },
-            hgetall: () => Promise.resolve(Object.fromEntries(appliedPayloads)),
+            hgetall: (key: string) => Promise.resolve(Object.fromEntries(payloadsFor(key))),
             hdel: (_key: string, eventId: string) => {
                 assert(_key.startsWith('mint-rate-limit-applied:'))
-                appliedPayloads.delete(eventId)
+                payloadsFor(_key).delete(eventId)
                 return Promise.resolve(1)
             },
         }),
@@ -807,4 +810,163 @@ void test('the existing Tokens job publishes and retries quiet reopenings at fin
     assert.equal(send.mock.callCount(), 2)
     assert.equal(first.id, retry.id)
     assert.equal(waiting, false)
+})
+
+void test('a scheduled removal publishes once whether the mint or worker settles it first', async (t) => {
+    const originalTopic = config.amazonSns.topicArn
+    config.amazonSns.topicArn = 'fixture-only'
+    t.after(() => {
+        config.amazonSns.topicArn = originalTopic
+    })
+
+    const appliedMessages: SnsEvent[] = []
+    let rejectSend = false
+    t.mock.method(Sns, 'getInstance', () => ({
+        sendFinalized: (event: SnsEvent) => {
+            if (rejectSend) return Promise.reject(new Error('SNS unavailable'))
+            appliedMessages.push(event)
+            return Promise.resolve(true)
+        },
+    }))
+    let canonicalHash = '0xobserved'
+    const getBlockHash = t.mock.fn((height: number) => {
+        assert.equal(height, 201)
+        return Promise.resolve(canonicalHash)
+    })
+    t.mock.method(Rpc, 'getInstance', () =>
+        Promise.resolve({
+            api: { rpc: { chain: { getBlockHash: { raw: getBlockHash } } } },
+        })
+    )
+    const collectionBytes = encodeCurrentAndLegacy('Collections', collectionValue(undefined)).current
+    const tokenBytes = encodeCurrentAndLegacy('Tokens', tokenValue(undefined)).current
+    const runtime = runtime1040((_method, params) => {
+        const collectionKey = runtime.encodeStorageKey('MultiTokens.Collections', 2n)
+        const tokenKey = runtime.encodeStorageKey('MultiTokens.Tokens', 2n, 0n)
+        return Promise.resolve(
+            params?.[0] === collectionKey ? collectionBytes : params?.[0] === tokenKey ? tokenBytes : null
+        )
+    })
+    const pendingPolicy = toMintRateLimitStateModel(
+        {
+            limit: { period: 64n, max: 100n },
+            window: { lastSlot: 24n, buckets: Array<bigint>(9).fill(0n) },
+            pending: { effectiveBlock: 200n, newLimit: undefined },
+        },
+        199
+    )
+    assert.equal(pendingPolicy?.pending?.effectiveBlock, 200n)
+    const block = { _runtime: runtime, height: 201, hash: '0xobserved' } as Block
+    const event = eventItem(runtime, 'MultiTokens.Minted', {
+        collectionId: '2',
+        tokenId: '0',
+        issuer: { __kind: 'Signed', value: owner },
+        recipient: owner,
+        amount: '1',
+    })
+    const account = new Account({ id: owner })
+    const job = { log: () => Promise.resolve(1) } as Job
+
+    for (const scenario of ['mint first', 'worker first', 'aborted mint', 'orphaned observation'] as const) {
+        let finalizedHeight = 200
+        let indexedPolicy = pendingPolicy
+        const mint = async (skipSave = false) => {
+            const collection = new Collection({ id: '2', collectionId: 2n })
+            const token = new Token({
+                id: '2-0',
+                tokenId: 0n,
+                collection,
+                supply: 0n,
+                infusion: 0n,
+                mintRateLimit: pendingPolicy,
+            })
+            const tokenAccount = new TokenAccount({ balance: 0n, totalBalance: 0n })
+            const ctx = {
+                store: {
+                    findOneBy: () => Promise.resolve(account),
+                    findOne: (entity: unknown, options: { lock?: { mode: string } }) => {
+                        if (options.lock) {
+                            assert.equal(options.lock.mode, 'pessimistic_write')
+                            return Promise.resolve(new Token({ id: token.id, mintRateLimit: indexedPolicy }))
+                        }
+                        return Promise.resolve(entity === Token ? token : tokenAccount)
+                    },
+                    save: (entity: unknown) => {
+                        if (entity instanceof Token) indexedPolicy = entity.mintRateLimit ?? null
+                        return Promise.resolve()
+                    },
+                },
+            } as never
+            const result = await processMinted(ctx, block, event, skipSave)
+            assert(Array.isArray(result))
+            if (skipSave) {
+                assert.equal(result[2], undefined)
+                return
+            }
+            assert.equal(result[2]?.name, 'MultiTokens.Minted')
+            assert.equal(result[2].body.mintRateLimitStatus, null)
+        }
+        const query = <T>(sql: string, params?: unknown[]): Promise<T> => {
+            if (sql.includes('squid_processor.status')) return Promise.resolve([{ height: finalizedHeight }] as T)
+            if (sql.includes('pending,effectiveBlock') && sql.includes('FOR UPDATE') && sql.includes('FROM "token"')) {
+                const state = indexedPolicy
+                return Promise.resolve((state?.pending ? [{ id: '2-0', state: state.toJSON() }] : []) as T)
+            }
+            if (sql.startsWith('UPDATE "token"')) {
+                assert.deepEqual(JSON.parse(String(params?.[0])), [{ id: '2-0', state: null }])
+                indexedPolicy = null
+            }
+            if (sql.includes('AS pending'))
+                return Promise.resolve([{ pending: indexedPolicy?.pending?.effectiveBlock.toString() ?? null }] as T)
+            return Promise.resolve([] as T)
+        }
+        const transaction = <T>(run: (manager: { query: typeof query }) => Promise<T>) => run({ query })
+        const worker = () => applyPendingMintRateLimitChanges(job, { query, transaction })
+        appliedMessages.length = 0
+        const rpcCalls = getBlockHash.mock.callCount()
+        await mint(true)
+        assert.equal(observedPayloads.size, 0, 'historical replay does not stage a notification')
+        if (scenario === 'worker first') {
+            await worker()
+            await mint()
+            assert.equal(observedPayloads.size, 0, 'the worker already consumed the pending policy')
+        } else if (scenario === 'aborted mint') {
+            await mint()
+            assert.equal(observedPayloads.size, 1)
+            indexedPolicy = pendingPolicy
+            await worker()
+            assert.equal(appliedMessages.length, 1)
+            assert.equal(observedPayloads.size, 0)
+            await mint()
+        } else {
+            await mint()
+            assert.equal(observedPayloads.size, 1)
+            await worker()
+            assert.equal(getBlockHash.mock.callCount(), rpcCalls, 'the observing block is still hot')
+            assert.equal(appliedMessages.length, 0)
+        }
+        finalizedHeight = 201
+        if (scenario === 'mint first') {
+            rejectSend = true
+            await assert.rejects(worker(), /SNS unavailable/)
+            assert.equal(observedPayloads.size, 1)
+            rejectSend = false
+        }
+        if (scenario === 'orphaned observation') canonicalHash = '0xcanonical'
+        await worker()
+        await worker()
+        assert.equal(indexedPolicy, null)
+        assert.equal(observedPayloads.size, 0)
+        assert.deepEqual(
+            appliedMessages.map(({ name, body }) => ({ name, body })),
+            scenario === 'orphaned observation'
+                ? []
+                : [
+                      {
+                          name: 'MultiTokens.MintRateLimitChangeApplied',
+                          body: { collectionId: '2', tokenId: '0', effectiveBlock: '200', limit: null },
+                      },
+                  ]
+        )
+    }
 })

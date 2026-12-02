@@ -3,7 +3,7 @@ import { Collection, Token } from '~/model'
 import * as mappings from '~/pallet/index'
 import { EventHandlerResult } from '~/processor.handler'
 import { SnsEvent } from '~/util/sns'
-import { toMintRateLimitStateModel } from './mint-rate-limit-state'
+import { refreshMintRateLimitState } from './mint-rate-limit-state'
 
 function snsEvent(item: EventItem, body: Record<string, unknown>): SnsEvent {
     return {
@@ -37,10 +37,11 @@ async function updateMintRateLimit(
             )
         }
 
-        collection.mintRateLimit = toMintRateLimitStateModel(
+        collection.mintRateLimit = await refreshMintRateLimitState(
+            ctx,
+            collection,
             chainCollection.mintRateLimit,
-            block.height,
-            collection.mintRateLimit?.mintBlockedUntil
+            block
         )
         await ctx.store.save(collection)
         return
@@ -61,11 +62,7 @@ async function updateMintRateLimit(
         )
     }
 
-    token.mintRateLimit = toMintRateLimitStateModel(
-        chainToken.mintRateLimit,
-        block.height,
-        token.mintRateLimit?.mintBlockedUntil
-    )
+    token.mintRateLimit = await refreshMintRateLimitState(ctx, token, chainToken.mintRateLimit, block)
     await ctx.store.save(token)
 }
 
