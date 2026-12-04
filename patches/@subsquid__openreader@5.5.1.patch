@@ -1,0 +1,16 @@
+diff --git a/lib/dialect/opencrud/schema.js b/lib/dialect/opencrud/schema.js
+index 70d46eef47ad1e75c230edece508421fbb91e271..b4f1cc25277c89e0ebd7b4ad3c4ada223a74aec8 100644
+--- a/lib/dialect/opencrud/schema.js
++++ b/lib/dialect/opencrud/schema.js
+@@ -476,6 +476,11 @@ class SchemaBuilder {
+                     }
+                 }
+                 context.openreader.responseSizeLimit?.check(() => (0, limit_size_1.getConnectionSize)(model, typeName, req) + 1);
++                if (req.totalCount && !req.pageInfo && edgesTree == null) {
++                    return {
++                        totalCount: await context.openreader.executeQuery(new query_1.CountQuery(model, context.openreader.dbType, typeName, req.where))
++                    };
++                }
+                 let result = await context.openreader.executeQuery(new query_1.ConnectionQuery(model, context.openreader.dbType, typeName, req));
+                 if (req.totalCount && result.totalCount == null) {
+                     result.totalCount = await context.openreader.executeQuery(new query_1.CountQuery(model, context.openreader.dbType, typeName, req.where));
