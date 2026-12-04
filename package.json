@@ -148,6 +148,9 @@
       "tmp@<0.2.6": "0.2.7",
       "uuid@<11.1.1": "11.1.1",
       "xml2js@<0.5.0": "0.5.0"
+    },
+    "patchedDependencies": {
+      "@subsquid/openreader@5.5.1": "patches/@subsquid__openreader@5.5.1.patch"
     }
   }
 }

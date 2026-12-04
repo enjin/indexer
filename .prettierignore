@@ -4,6 +4,7 @@
 .nx
 lib
 node_modules
+patches
 db
 # src/type
 src/model/generated
